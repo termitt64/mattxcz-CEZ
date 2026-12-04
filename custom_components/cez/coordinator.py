@@ -1,9 +1,11 @@
 """Koordinátor aktualizací dat pro ČEZ Distribuce."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
 
@@ -18,6 +20,7 @@ try:
     from homeassistant.components.recorder.statistics import StatisticMeanType
 except ImportError:  # starší HA bez StatisticMeanType - has_mean/has_sum stačí
     StatisticMeanType = None  # type: ignore[assignment,misc]
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfEnergy
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
@@ -99,6 +102,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         om_type: str = OM_TYPE_CONSUMPTION,
         hdo_signal: str = "",
         on_uid_changed: Callable[[str], None] | None = None,
+        config_entry: ConfigEntry | None = None,
     ) -> None:
         self._client = client
         self._hdo_signal = hdo_signal or ""
@@ -177,9 +181,14 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # přeimportovací okno (issue #40) - viz _async_find_old_statistic_gap.
         self._last_gap_scan: datetime | None = None
 
+        self._defer_pnd_once = True
+        self._pnd_deferred = False
+        self._pnd_lock = asyncio.Lock()
+
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=config_entry,
             name=DOMAIN,
             update_interval=timedelta(seconds=UPDATE_INTERVAL_SECONDS),
         )
@@ -196,14 +205,19 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Stáhne všechna potřebná data z ČEZ API."""
+        started = time.monotonic()
         previous_data = self.data or {}
         merged_data: dict[str, Any] = dict(previous_data)
         all_fresh = True
 
         async def _load_dataset(key: str, fetcher: Any) -> None:
             nonlocal all_fresh
+            stage_start = time.monotonic()
             try:
                 merged_data[key] = await fetcher()
+                _LOGGER.debug(
+                    "ČEZ %s načteno za %.1f s.", key, time.monotonic() - stage_start
+                )
             except CezInvalidCredentialsError as err:
                 # Heslo se změnilo - HA nabídne reauth flow.
                 raise ConfigEntryAuthFailed(str(err)) from err
@@ -280,7 +294,43 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # 'anlage' pnd/data nepotřebuje, slouží jen jako znak dokončeného
         # doplnění metadat z portálu. Bez portálu (přihlášení v prohlížeči)
         # stačí partner z tokenu.
+        defer_pnd = self._defer_pnd_once
+        self._defer_pnd_once = False
         if self._partner and (self._anlage or not portal):
+            if defer_pnd:
+                self._pnd_deferred = True
+                _LOGGER.debug("Import hodinových dat odložen na pozadí (rychlý start).")
+            else:
+                await self._async_update_pnd(merged_data.get(DATA_READINGS), portal)
+        else:
+            _LOGGER.debug(
+                "Přeskakuji import hodinové spotřeby - chybí 'partner'/'anlage' "
+                "v config entry (stará instalace před touto funkcí, nebo "
+                "odběratel bez chytrého elektroměru)."
+            )
+
+        _LOGGER.debug("Aktualizace ČEZ dokončena za %.1f s.", time.monotonic() - started)
+        return merged_data
+
+    async def async_run_deferred_pnd(self) -> None:
+        """Dožene import hodinových dat odložený prvním refreshem."""
+        if not self._pnd_deferred:
+            return
+        self._pnd_deferred = False
+        portal = self._client.has_portal_login
+        readings = (self.data or {}).get(DATA_READINGS)
+        try:
+            await self._async_update_pnd(readings, portal)
+        except ConfigEntryAuthFailed as err:
+            _LOGGER.warning("Přihlášení ČEZ (MEPAS) bylo odmítnuto: %s", err)
+            if self.config_entry is not None:
+                self.config_entry.async_start_reauth(self.hass)
+            return
+        self.async_update_listeners()
+
+    async def _async_update_pnd(self, readings: Any, portal: bool) -> None:
+        async with self._pnd_lock:
+            started = time.monotonic()
             if not portal:
                 # Hodinová data jsou tu jediná přihlášená data - odmítnutý
                 # refresh token musí vést na reauth, ne jen na log (chyby
@@ -292,6 +342,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 except Exception as err:  # noqa: BLE001
                     # Síť/výpadek CAS - import níž to zkusí znovu a zaloguje.
                     _LOGGER.warning("Obnova přihlášení ČEZ (MEPAS) selhala: %s", err)
+            self._async_start_pnd_status_check()
             try:
                 await self._async_update_pnd_statistics()
             except Exception:  # noqa: BLE001
@@ -299,27 +350,48 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "Import hodinové spotřeby (pnd/data) selhal "
                     "(ostatní senzory tím nejsou dotčeny)."
                 )
+            stage_start = time.monotonic()
             try:
                 await self._async_update_energy_periods()
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("Výpočet denních/měsíčních součtů hodinových dat selhal.")
             if not self._is_production and portal:
                 try:
-                    await self._async_update_meter_estimate(merged_data.get(DATA_READINGS))
+                    await self._async_update_meter_estimate(readings)
                 except Exception:  # noqa: BLE001
                     self.meter_estimate = None
                     _LOGGER.exception(
                         "Výpočet odhadovaného stavu elektroměru selhal "
                         "(ostatní senzory tím nejsou dotčeny, issue #40)."
                     )
-        else:
             _LOGGER.debug(
-                "Přeskakuji import hodinové spotřeby - chybí 'partner'/'anlage' "
-                "v config entry (stará instalace před touto funkcí, nebo "
-                "odběratel bez chytrého elektroměru)."
+                "Součty za období a odhad elektroměru za %.1f s; hodinová data "
+                "celkem za %.1f s.",
+                time.monotonic() - stage_start,
+                time.monotonic() - started,
             )
 
-        return merged_data
+    def _async_start_pnd_status_check(self) -> None:
+        if self._pnd_status_checked:
+            return
+        self._pnd_status_checked = True
+
+        async def _run() -> None:
+            started = time.monotonic()
+            try:
+                await self._async_log_pnd_status()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("Diagnostika pnd/status selhala (%s).", err)
+            _LOGGER.debug(
+                "Diagnostika pnd/status (vč. sond) za %.1f s.", time.monotonic() - started
+            )
+            self.async_update_listeners()
+
+        name = f"{DOMAIN} pnd/status diagnostics {self._ean}"
+        if self.config_entry is not None:
+            self.config_entry.async_create_background_task(self.hass, _run(), name)
+        else:
+            self.hass.async_create_background_task(_run(), name)
 
     async def _async_fetch_readings(self) -> Any:
         """Historie odečtů s obnovou zastaralého UID (issue #43)."""
@@ -402,14 +474,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         recorder = get_instance(self.hass)
         now = datetime.now(timezone.utc)
 
-        # Diagnostika (issue #30) - nezávislá na zbytku metody, nikdy
-        # nesmí zablokovat/shodit reálný import dat, proto vlastní try/except
-        # navíc k tomu, co má metoda samotná.
-        try:
-            await self._async_log_pnd_status()
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.debug("Diagnostika pnd/status selhala (%s), pokračuji.", err)
-
+        stage_start = time.monotonic()
         last_stats = await recorder.async_add_executor_job(
             get_last_statistics, self.hass, 1, statistic_id, True, {"start", "sum"}
         )
@@ -429,6 +494,11 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.pnd_first_timestamp = await self._async_find_first_statistic_start(
                     recorder, statistic_id, now
                 )
+                _LOGGER.debug(
+                    "Začátek statistiky %s zjištěn za %.1f s.",
+                    statistic_id,
+                    time.monotonic() - stage_start,
+                )
             # Vždy se ohlédneme aspoň PND_TRAILING_SAFETY_DAYS zpátky, ne
             # jen od posledního naimportovaného bodu dál - ČEZ občas
             # doplňuje historii nespolehlivě (den vrátí prázdno, další den
@@ -441,6 +511,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Díry STARŠÍ než přeimportovací okno (issue #40) - ČEZ data
             # občas doplní později než za PND_TRAILING_SAFETY_DAYS. Chyba
             # kontroly nesmí shodit běžný import.
+            gap_scan_start = time.monotonic()
             try:
                 gap_start = await self._async_find_old_statistic_gap(
                     recorder, statistic_id, now, fetch_start
@@ -448,6 +519,9 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             except Exception as err:  # noqa: BLE001
                 gap_start = None
                 _LOGGER.debug("Kontrola děr ve statistice selhala (%s).", err)
+            _LOGGER.debug(
+                "Kontrola děr ve statistice za %.1f s.", time.monotonic() - gap_scan_start
+            )
             if gap_start is not None and gap_start < fetch_start:
                 fetch_start = gap_start
         else:
@@ -497,6 +571,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 err,
             )
 
+        fetch_started = time.monotonic()
         raw_points, unit = await fetch_pnd_chunked(
             self._client,
             self._partner,
@@ -506,6 +581,14 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._assembly_code,
             MAX_PND_INTERVAL_DAYS,
             on_chunk_error=_log_chunk_error,
+        )
+        _LOGGER.debug(
+            "pnd/data %s .. %s staženo za %.1f s (%d bodů, %d chybných oken).",
+            fetch_start.isoformat(),
+            now.isoformat(),
+            time.monotonic() - fetch_started,
+            len(raw_points or []),
+            len(chunk_errors),
         )
         if not raw_points:
             if chunk_errors:
@@ -1059,17 +1142,12 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         vůbec nabízí, přímo v HA logu - bez nutnosti ručně spouštět
         scripts/test_pnd_consumption.py --status. Nevoláme to každou
         hodinu (partner/EAN se v rámci běhu HA nemění), jen jednou po
-        startu, a NEBLOKUJE to skutečný import dat - volá se před ním,
-        ale jakákoliv chyba se jen zaloguje a pokračuje se dál.
+        startu, na pozadí; jakákoliv chyba se jen zaloguje.
 
         Neznáme přesnou strukturu odpovědi (žádný zachycený vzorek), proto
         se nepokoušíme nic automaticky rozhodovat - jen co nejvíc
         informací do logu a na diagnostickou entitu, ať to jde vyhodnotit
         z reportů uživatelů (viz issue #30 diskuze)."""
-        if self._pnd_status_checked:
-            return
-        self._pnd_status_checked = True
-
         try:
             status = await self._client.get_pnd_status(self._partner)
         except Exception as err:  # noqa: BLE001

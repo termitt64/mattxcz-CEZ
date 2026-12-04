@@ -1,6 +1,7 @@
 """Async REST klient pro ČEZ Distribuce."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -519,6 +520,7 @@ class CezDistribuceApiClient:
         self._mepas_refresh_token: str | None = refresh_token or None
         self._on_refresh_token = on_refresh_token
         self._mepas_token_expires_at: float | None = None
+        self._mepas_token_lock = asyncio.Lock()
         self._mepas_id_token: str | None = None
         self._anon_cookies: aiohttp.CookieJar | None = None
 
@@ -1194,16 +1196,19 @@ class CezDistribuceApiClient:
         """Zajistí platný MEPAS access token (refresh token, jinak heslo)."""
         if self._mepas_token_valid():
             return
-        if self._mepas_refresh_token:
-            try:
-                await self.refresh_mepas_token()
+        async with self._mepas_token_lock:
+            if self._mepas_token_valid():
                 return
-            except CezInvalidCredentialsError:
-                self._mepas_refresh_token = None
-                if not self.has_portal_login:
-                    raise
-                _LOGGER.debug("Refresh token odmítnut, přihlašuji se heslem.")
-        await self.login_mepas()
+            if self._mepas_refresh_token:
+                try:
+                    await self.refresh_mepas_token()
+                    return
+                except CezInvalidCredentialsError:
+                    self._mepas_refresh_token = None
+                    if not self.has_portal_login:
+                        raise
+                    _LOGGER.debug("Refresh token odmítnut, přihlašuji se heslem.")
+            await self.login_mepas()
 
     async def get_mepas_userinfo(self) -> dict[str, Any]:
         """Profil uživatele z CAS (claims), best-effort pro config flow."""

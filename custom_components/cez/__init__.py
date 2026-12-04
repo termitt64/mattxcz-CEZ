@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 import aiohttp
 from homeassistant.config_entries import ConfigEntry
@@ -156,6 +157,7 @@ async def _async_ensure_portal_environment(
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Nastaví integraci z config entry."""
+    setup_started = time.monotonic()
     browser_login = (
         entry.data.get(CONF_AUTH_METHOD, AUTH_METHOD_PASSWORD) == AUTH_METHOD_BROWSER
     )
@@ -245,20 +247,31 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         om_type=om_type,
         hdo_signal=entry.data.get(CONF_HDO_SIGNAL, ""),
         on_uid_changed=_store_new_uid,
+        config_entry=entry,
     )
+    refresh_started = time.monotonic()
     await coordinator.async_config_entry_first_refresh()
-    _LOGGER.debug("První načtení dat config entry dokončeno.")
+    _LOGGER.debug(
+        "První načtení dat config entry dokončeno za %.1f s (přihlášení %.1f s).",
+        time.monotonic() - refresh_started,
+        refresh_started - setup_started,
+    )
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     _LOGGER.debug("Platformy ČEZ byly načteny.")
+    entry.async_create_background_task(
+        hass,
+        coordinator.async_run_deferred_pnd(),
+        f"{DOMAIN} deferred hourly data import {ean}",
+    )
     if not browser_login and (not partner or not anlage):
-        task = hass.async_create_task(
+        entry.async_create_background_task(
+            hass,
             _async_enrich_partner_and_anlage(hass, entry, client, coordinator, uid),
-            name=f"{DOMAIN} enrich supply point metadata",
+            f"{DOMAIN} enrich supply point metadata {ean}",
         )
-        entry.async_on_unload(task.cancel)
         _LOGGER.debug("Dohledání metadat hodinových dat běží na pozadí.")
     return True
 
