@@ -35,6 +35,7 @@ from .const import (
     AUTH_METHOD_BROWSER,
     CONF_ANLAGE,
     CONF_AUTH_METHOD,
+    CONF_BROWSER_LOGIN_AT,
     CONF_EAN,
     CONF_HDO_SIGNAL,
     CONF_OM_TYPE,
@@ -330,6 +331,7 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     CONF_AUTH_METHOD: AUTH_METHOD_BROWSER,
                     CONF_REFRESH_TOKEN: token,
                     CONF_REFRESH_TOKEN_ISSUED_AT: client.refresh_token_issued_at,
+                    CONF_BROWSER_LOGIN_AT: client.browser_login_at,
                 },
             )
         return await self.async_step_browser_supply_point()
@@ -444,6 +446,7 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 CONF_AUTH_METHOD: AUTH_METHOD_BROWSER,
                 CONF_REFRESH_TOKEN: client.mepas_refresh_token,
                 CONF_REFRESH_TOKEN_ISSUED_AT: client.refresh_token_issued_at,
+                CONF_BROWSER_LOGIN_AT: client.browser_login_at,
                 CONF_EAN: ean,
                 "uid": "",
                 CONF_PARTNER: partner,

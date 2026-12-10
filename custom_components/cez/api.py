@@ -469,6 +469,7 @@ class CezDistribuceApiClient:
         refresh_token: str | None = None,
         on_refresh_token: Callable[[str], None] | None = None,
         refresh_token_issued_at: float | None = None,
+        browser_login_at: float | None = None,
     ) -> None:
         self._username = username or ""
         self._password = password or ""
@@ -521,6 +522,9 @@ class CezDistribuceApiClient:
         self._mepas_refresh_token: str | None = refresh_token or None
         self._on_refresh_token = on_refresh_token
         self._refresh_token_issued_at = refresh_token_issued_at
+        self._browser_login_at = browser_login_at
+        self.refresh_token_rotations = 0
+        self.last_refresh_at: float | None = None
         self._mepas_token_expires_at: float | None = None
         self._mepas_token_lock = asyncio.Lock()
         self._mepas_id_token: str | None = None
@@ -1092,9 +1096,10 @@ class CezDistribuceApiClient:
         refresh = body.get("refreshToken") or body.get("refresh_token")
         if refresh and refresh != self._mepas_refresh_token:
             if self._mepas_refresh_token:
+                self.refresh_token_rotations += 1
                 _LOGGER.info(
                     "ČEZ vydal nový refresh token (předchozí byl starý %s).",
-                    self._refresh_token_age(),
+                    self._age(self._refresh_token_issued_at),
                 )
             self._mepas_refresh_token = refresh
             self._refresh_token_issued_at = time.time()
@@ -1165,6 +1170,7 @@ class CezDistribuceApiClient:
             )
         if status >= 400 or data is None:
             raise CezAuthError(f"MEPAS token endpoint vrátil HTTP {status}.")
+        self._browser_login_at = time.time()
         self._apply_token_response(data)
 
     async def refresh_mepas_token(self) -> None:
@@ -1186,10 +1192,13 @@ class CezDistribuceApiClient:
             raise CezInvalidCredentialsError(
                 f"ČEZ odmítl refresh token (HTTP {status}, "
                 f"{self._token_error(data, text)}, token starý "
-                f"{self._refresh_token_age()}) - je nutné se znovu přihlásit."
+                f"{self._age(self._refresh_token_issued_at)}, přihlášení před "
+                f"{self._age(self._browser_login_at)}, rotací od startu "
+                f"{self.refresh_token_rotations}) - je nutné se znovu přihlásit."
             )
         if status >= 400 or data is None:
             raise CezAuthError(f"MEPAS obnova tokenu: HTTP {status}.")
+        self.last_refresh_at = time.time()
         self._apply_token_response(data)
         _LOGGER.debug("MEPAS access token obnoven refresh tokenem.")
 
@@ -1197,10 +1206,15 @@ class CezDistribuceApiClient:
     def refresh_token_issued_at(self) -> float | None:
         return self._refresh_token_issued_at
 
-    def _refresh_token_age(self) -> str:
-        if self._refresh_token_issued_at is None:
+    @property
+    def browser_login_at(self) -> float | None:
+        return self._browser_login_at
+
+    @staticmethod
+    def _age(timestamp: float | None) -> str:
+        if timestamp is None:
             return "neznámo"
-        return f"{(time.time() - self._refresh_token_issued_at) / 3600:.1f} h"
+        return f"{(time.time() - timestamp) / 3600:.1f} h"
 
     def _mepas_token_valid(self) -> bool:
         if not self._mepas_access_token:

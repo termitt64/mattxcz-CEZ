@@ -25,6 +25,7 @@ from .const import (
     AUTH_METHOD_PASSWORD,
     CONF_ANLAGE,
     CONF_AUTH_METHOD,
+    CONF_BROWSER_LOGIN_AT,
     CONF_EAN,
     CONF_HDO_SIGNAL,
     CONF_OM_TYPE,
@@ -221,6 +222,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         refresh_token_issued_at=(
             _refresh_token_issued_at(entry) if browser_login else None
         ),
+        browser_login_at=entry.data.get(CONF_BROWSER_LOGIN_AT) if browser_login else None,
     )
 
     try:
