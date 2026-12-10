@@ -160,6 +160,9 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # hodinu (pnd_processing.summarize_energy_periods) - počítá se
         # z dlouhodobé statistiky po každém importu, čtou je CezPeriodEnergySensor.
         self.pnd_periods: dict[str, Any] | None = None
+        # Recorder zapisuje import asynchronně - čerstvé hodiny nemusí být
+        # při výpočtu součtů ještě v databázi.
+        self._last_imported_hours: dict[datetime, float] = {}
 
         # Diagnostika pnd/status (issue #30) - jednou za běh HA zjistíme a
         # zalogujeme, jaké assemblyCode kódy ČEZ pro tohoto partnera/EAN
@@ -711,6 +714,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         async_add_external_statistics(self.hass, metadata, statistics)
         self.last_pnd_timestamp = newest_hour_start + timedelta(hours=1)
         self.pnd_total_kwh = running_sum
+        self._last_imported_hours = dict(hourly_buckets)
         oldest_hour_start = min(hourly_buckets)
         if self.pnd_first_timestamp is None or oldest_hour_start < self.pnd_first_timestamp:
             self.pnd_first_timestamp = oldest_hour_start
@@ -740,7 +744,10 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 continue
             if not isinstance(row_start, datetime):
                 row_start = datetime.fromtimestamp(float(row_start), tz=timezone.utc)
-            hours[row_start] = float(value)
+            hours[row_start.astimezone(timezone.utc)] = float(value)
+        for hour_start, kwh in self._last_imported_hours.items():
+            if hour_start.astimezone(timezone.utc) >= start:
+                hours[hour_start.astimezone(timezone.utc)] = kwh
         self.pnd_periods = summarize_energy_periods(hours, now_local) if hours else None
 
     async def _async_find_old_statistic_gap(

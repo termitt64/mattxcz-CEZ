@@ -45,6 +45,7 @@ from .const import (
     CONF_PRICE_NT,
     CONF_PRICE_VT,
     CONF_REFRESH_TOKEN,
+    CONF_REFRESH_TOKEN_ISSUED_AT,
     CONF_USERNAME,
     DEFAULT_PRICE_NT,
     DEFAULT_PRICE_VT,
@@ -328,6 +329,7 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 data_updates={
                     CONF_AUTH_METHOD: AUTH_METHOD_BROWSER,
                     CONF_REFRESH_TOKEN: token,
+                    CONF_REFRESH_TOKEN_ISSUED_AT: client.refresh_token_issued_at,
                 },
             )
         return await self.async_step_browser_supply_point()
@@ -441,6 +443,7 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             data={
                 CONF_AUTH_METHOD: AUTH_METHOD_BROWSER,
                 CONF_REFRESH_TOKEN: client.mepas_refresh_token,
+                CONF_REFRESH_TOKEN_ISSUED_AT: client.refresh_token_issued_at,
                 CONF_EAN: ean,
                 "uid": "",
                 CONF_PARTNER: partner,

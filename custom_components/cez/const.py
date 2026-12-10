@@ -48,6 +48,7 @@ CONF_AUTH_METHOD = "auth_method"
 AUTH_METHOD_PASSWORD = "password"
 AUTH_METHOD_BROWSER = "browser"
 CONF_REFRESH_TOKEN = "refresh_token"
+CONF_REFRESH_TOKEN_ISSUED_AT = "refresh_token_issued_at"
 
 # Názvy prostředí portálu dle landing aplikace (funkce environmentName).
 # Popisky voleb v config flow jsou dynamické (EAN), takže je nejde přeložit

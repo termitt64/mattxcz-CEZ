@@ -33,6 +33,7 @@ from .const import (
     CONF_PORTAL_ENVIRONMENT,
     CONF_PORTAL_PARTNER,
     CONF_REFRESH_TOKEN,
+    CONF_REFRESH_TOKEN_ISSUED_AT,
     CONF_USERNAME,
     DOMAIN,
     OM_TYPE_CONSUMPTION,
@@ -155,6 +156,15 @@ async def _async_ensure_portal_environment(
     _LOGGER.info("Prostředí portálu ČEZ uloženo do konfigurace (%s).", environment[0])
 
 
+def _refresh_token_issued_at(entry: ConfigEntry) -> float | None:
+    """Čas vydání refresh tokenu; u entries přihlášených před jeho ukládáním
+    odhad podle poslední změny entry (= přihlášení, pokud token nerotoval)."""
+    issued_at = entry.data.get(CONF_REFRESH_TOKEN_ISSUED_AT)
+    if issued_at is None and (modified := getattr(entry, "modified_at", None)):
+        issued_at = modified.timestamp()
+    return issued_at
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Nastaví integraci z config entry."""
     setup_started = time.monotonic()
@@ -192,7 +202,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # starý pak už neplatí, nový se musí hned uložit.
         if entry.data.get(CONF_REFRESH_TOKEN) != token:
             hass.config_entries.async_update_entry(
-                entry, data={**entry.data, CONF_REFRESH_TOKEN: token}
+                entry,
+                data={
+                    **entry.data,
+                    CONF_REFRESH_TOKEN: token,
+                    CONF_REFRESH_TOKEN_ISSUED_AT: client.refresh_token_issued_at,
+                },
             )
 
     session = aiohttp.ClientSession()
@@ -203,6 +218,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         portal_environment=portal_environment,
         refresh_token=entry.data.get(CONF_REFRESH_TOKEN) if browser_login else None,
         on_refresh_token=_store_refresh_token if browser_login else None,
+        refresh_token_issued_at=(
+            _refresh_token_issued_at(entry) if browser_login else None
+        ),
     )
 
     try:

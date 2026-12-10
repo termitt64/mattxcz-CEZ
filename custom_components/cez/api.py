@@ -468,6 +468,7 @@ class CezDistribuceApiClient:
         portal_environment: tuple[str, str] | None = None,
         refresh_token: str | None = None,
         on_refresh_token: Callable[[str], None] | None = None,
+        refresh_token_issued_at: float | None = None,
     ) -> None:
         self._username = username or ""
         self._password = password or ""
@@ -519,6 +520,7 @@ class CezDistribuceApiClient:
         # obměna (rotace) se hlásí přes on_refresh_token k uložení.
         self._mepas_refresh_token: str | None = refresh_token or None
         self._on_refresh_token = on_refresh_token
+        self._refresh_token_issued_at = refresh_token_issued_at
         self._mepas_token_expires_at: float | None = None
         self._mepas_token_lock = asyncio.Lock()
         self._mepas_id_token: str | None = None
@@ -1089,7 +1091,13 @@ class CezDistribuceApiClient:
 
         refresh = body.get("refreshToken") or body.get("refresh_token")
         if refresh and refresh != self._mepas_refresh_token:
+            if self._mepas_refresh_token:
+                _LOGGER.info(
+                    "ČEZ vydal nový refresh token (předchozí byl starý %s).",
+                    self._refresh_token_age(),
+                )
             self._mepas_refresh_token = refresh
+            self._refresh_token_issued_at = time.time()
             if self._on_refresh_token is not None:
                 self._on_refresh_token(refresh)
         _LOGGER.debug(
@@ -1177,12 +1185,22 @@ class CezDistribuceApiClient:
         if self._token_rejected(status, data):
             raise CezInvalidCredentialsError(
                 f"ČEZ odmítl refresh token (HTTP {status}, "
-                f"{self._token_error(data, text)}) - je nutné se znovu přihlásit."
+                f"{self._token_error(data, text)}, token starý "
+                f"{self._refresh_token_age()}) - je nutné se znovu přihlásit."
             )
         if status >= 400 or data is None:
             raise CezAuthError(f"MEPAS obnova tokenu: HTTP {status}.")
         self._apply_token_response(data)
         _LOGGER.debug("MEPAS access token obnoven refresh tokenem.")
+
+    @property
+    def refresh_token_issued_at(self) -> float | None:
+        return self._refresh_token_issued_at
+
+    def _refresh_token_age(self) -> str:
+        if self._refresh_token_issued_at is None:
+            return "neznámo"
+        return f"{(time.time() - self._refresh_token_issued_at) / 3600:.1f} h"
 
     def _mepas_token_valid(self) -> bool:
         if not self._mepas_access_token:
